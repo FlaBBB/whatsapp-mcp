@@ -644,7 +644,7 @@ func downloadErrorStatus(err error) int {
 }
 
 // Function to download media from a message
-func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+func downloadMedia(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
 	// Get media info from the database
 	info, err := messageStore.GetMediaInfo(messageID, chatJID)
 	if err != nil {
@@ -720,7 +720,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(context.Background(), downloader)
+	mediaData, err := client.Download(ctx, downloader)
 	if err != nil {
 		if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
 			errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
@@ -841,8 +841,8 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		// Download the media
-		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
+		// Download the media, cancelling the CDN fetch when the client goes away
+		success, mediaType, filename, path, err := downloadMedia(r.Context(), client, messageStore, req.MessageID, req.ChatJID)
 
 		// Handle download result
 		if !success || err != nil {
@@ -871,9 +871,17 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	serverAddr := fmt.Sprintf(":%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
-	// Run server in a goroutine so it doesn't block
+	// Run server in a goroutine so it doesn't block. The write deadline covers a media
+	// download; without it a stalled client or CDN fetch holds a goroutine forever.
+	server := &http.Server{
+		Addr:              serverAddr,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      5 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := server.ListenAndServe(); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()

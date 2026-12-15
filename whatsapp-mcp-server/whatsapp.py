@@ -10,6 +10,11 @@ import audio
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
 
+# A wedged bridge (websocket reconnect, systemd restart, slow CDN fetch) must never hang the
+# MCP client: every call to the bridge is bounded.
+REQUEST_TIMEOUT = float(os.environ.get("WHATSAPP_REQUEST_TIMEOUT", "30"))
+DOWNLOAD_TIMEOUT = float(os.environ.get("WHATSAPP_DOWNLOAD_TIMEOUT", "120"))
+
 @dataclass
 class Message:
     timestamp: datetime
@@ -634,7 +639,7 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
             "message": message,
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -668,7 +673,7 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -708,7 +713,7 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -743,7 +748,7 @@ def download_media(message_id: str, chat_jid: str) -> Tuple[bool, str, Optional[
             "chat_jid": chat_jid
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=DOWNLOAD_TIMEOUT)
         
         if response.status_code == 200:
             result = response.json()
