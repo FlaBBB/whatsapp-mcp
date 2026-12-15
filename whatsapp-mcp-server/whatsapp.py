@@ -775,3 +775,39 @@ def download_media(message_id: str, chat_jid: Optional[str] = None, request_retr
         return False, f"Request error: {str(e)}", None
     except Exception as e:
         return False, f"Unexpected error: {str(e)}", None
+
+def request_history_sync(chat_jid: Optional[str] = None, count: int = 50) -> Tuple[bool, str]:
+    """Ask the bridge for an on-demand history sync of one chat.
+    
+    Backfills older messages of a chat (anchored on the oldest message already stored), which is
+    how a conversation with holes in it gets repaired. Newer messages are replayed by WhatsApp's
+    offline queue on reconnect; the bridge logs how many of those it received.
+    
+    Args:
+        chat_jid: Chat to backfill; defaults to the most recently active chat on the bridge.
+        count: How many messages to request (1-200, default 50).
+    
+    Returns:
+        A tuple of (success, message)
+    """
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/sync"
+        payload = {"count": count}
+        if chat_jid:
+            payload["chat_jid"] = chat_jid
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+        
+        if response.status_code == 200:
+            result = response.json()
+            return bool(result.get("success", False)), result.get("message", "Unknown response")
+        
+        try:
+            result = response.json()
+        except json.JSONDecodeError:
+            return False, f"Error: HTTP {response.status_code} - {response.text}"
+        return False, result.get("message") or f"Error: HTTP {response.status_code} - {response.text}"
+            
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"

@@ -12,7 +12,8 @@ from whatsapp import (
     send_message as whatsapp_send_message,
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
-    download_media as whatsapp_download_media
+    download_media as whatsapp_download_media,
+    request_history_sync as whatsapp_request_history_sync
 )
 
 # Initialize FastMCP server
@@ -248,6 +249,27 @@ def download_media(message_id: str, chat_jid: Optional[str] = None, request_retr
     return {
         "success": False,
         "message": message or "Failed to download media"
+    }
+
+@mcp.tool()
+def sync_history(chat_jid: Optional[str] = None, count: int = 50) -> Dict[str, Any]:
+    """Request an on-demand history sync (backfill) for one WhatsApp chat.
+    
+    Use this when a conversation has holes: the bridge asks the primary device for older messages
+    anchored on the oldest message it has stored for that chat. Messages newer than the newest
+    stored one are replayed by WhatsApp's offline queue on reconnect, not by this request.
+    
+    Args:
+        chat_jid: Chat to backfill; defaults to the most recently active chat
+        count: How many messages to request (1-200, default 50)
+    
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    success, message = whatsapp_request_history_sync(chat_jid, count)
+    return {
+        "success": success,
+        "message": message
     }
 
 if __name__ == "__main__":

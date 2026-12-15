@@ -140,6 +140,7 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **download_media**: Download media from a WhatsApp message and get the local file path (`chat_jid` optional)
+- **sync_history**: Request an on-demand history sync (backfill) for one chat, anchored on the oldest stored message
 
 ### Media Handling Features
 
@@ -165,10 +166,22 @@ the tool reports `media is no longer available from WhatsApp`. Options:
 - `AUTO_DOWNLOAD_MEDIA=1` on the bridge — download attachments as they arrive instead of on first
   request, which keeps them before they expire.
 
+By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
+
 Timeouts are configurable on the Python side: `WHATSAPP_REQUEST_TIMEOUT` (default 30s) for send and
 list calls, `WHATSAPP_DOWNLOAD_TIMEOUT` (default 120s) for downloads.
 
-By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
+#### Offline catch-up
+
+Messages sent or received while the bridge was not running are replayed by WhatsApp's offline
+queue on reconnect; the bridge logs what the server queued versus replayed
+(`Offline sync finished: replayed N of M`) and warns on a shortfall, so a gap is visible instead of
+silent.
+
+For gaps that the queue does not cover, `POST /api/sync` — the `sync_history` tool — requests an
+on-demand history sync for one chat (`chat_jid`, defaulting to the most recently active chat, and
+`count`, default 50). whatsmeow anchors that request on a known message, so it backfills **older**
+messages before the oldest stored one.
 
 ## Technical Details
 

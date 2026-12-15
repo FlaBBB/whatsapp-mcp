@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -779,6 +780,10 @@ var autoDownloadMedia = func() bool {
 	}
 }()
 
+// offlinePreviewed counts what the server said it would replay after a disconnect, so a short
+// replay can be reported instead of silently losing messages.
+var offlinePreviewed atomic.Int64
+
 // mediaRetryWait bounds how long a download waits for the sender's phone to re-upload the media.
 const mediaRetryWait = 20 * time.Second
 
@@ -1108,6 +1113,47 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for requesting an on-demand history sync (backfill for one chat)
+	http.HandleFunc("/api/sync", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, SendMessageResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+
+		var req struct {
+			ChatJID string `json:"chat_jid"`
+			Count   int    `json:"count"`
+		}
+		// An empty body is allowed: the most recent chat is used as the default.
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		if req.Count <= 0 || req.Count > 200 {
+			req.Count = 50
+		}
+
+		if req.ChatJID == "" {
+			latest, err := messageStore.GetLatestChatJID()
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, SendMessageResponse{
+					Success: false,
+					Message: "chat_jid is required: no chat with stored messages yet",
+				})
+				return
+			}
+			req.ChatJID = latest
+		}
+
+		if err := requestHistorySync(r.Context(), client, messageStore, req.ChatJID, req.Count); err != nil {
+			writeJSON(w, http.StatusBadGateway, SendMessageResponse{Success: false, Message: err.Error()})
+			return
+		}
+
+		writeJSON(w, http.StatusOK, SendMessageResponse{
+			Success: true,
+			Message: fmt.Sprintf("history sync requested for %s (%d messages)", req.ChatJID, req.Count),
+		})
+	})
+
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
@@ -1191,6 +1237,20 @@ func main() {
 			// Hand re-upload notifications to the download waiting for one
 			notifyMediaRetry(v)
 
+		case *events.OfflineSyncPreview:
+			// The server is about to replay what was missed while this process was not running.
+			offlinePreviewed.Store(int64(v.Total))
+			fmt.Printf("Offline sync: server queued %d missed events (%d messages, %d receipts)\n",
+				v.Total, v.Messages, v.Receipts)
+
+		case *events.OfflineSyncCompleted:
+			previewed := offlinePreviewed.Swap(0)
+			fmt.Printf("Offline sync finished: replayed %d missed events\n", v.Count)
+			if int64(v.Count) < previewed {
+				fmt.Printf("WARNING: %d missed events were queued but only %d were replayed; "+
+					"POST /api/sync to request a catch-up history sync\n", previewed, v.Count)
+			}
+
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 
@@ -1249,7 +1309,7 @@ func main() {
 		return
 	}
 
-	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
+	fmt.Println("\n✓ Connected to WhatsApp!")
 
 	// Start REST API server
 	startRESTServer(client, messageStore, 8080)
@@ -1485,40 +1545,91 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
 }
 
-// Request history sync from the server
-func requestHistorySync(client *whatsmeow.Client) {
+// requestHistorySync asks the primary device for `count` messages older than the oldest message
+// stored for chatJID. The response arrives as *events.HistorySync with type ON_DEMAND and is stored
+// by handleHistorySync.
+//
+// whatsmeow anchors an on-demand sync on a known message, so this backfills older history: messages
+// newer than the newest stored one are replayed by WhatsApp's offline queue (see the
+// OfflineSyncPreview/Completed logging below), not by this request.
+func requestHistorySync(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, chatJID string, count int) error {
 	if client == nil {
-		fmt.Println("Client is not initialized. Cannot request history sync.")
-		return
+		return errors.New("client is not initialized")
 	}
-
 	if !client.IsConnected() {
-		fmt.Println("Client is not connected. Please ensure you are connected to WhatsApp first.")
-		return
+		return errors.New("client is not connected")
 	}
-
 	if client.Store.ID == nil {
-		fmt.Println("Client is not logged in. Please scan the QR code first.")
-		return
+		return errors.New("client is not logged in")
+	}
+	if count <= 0 {
+		count = 50 // whatsmeow's recommended batch size
 	}
 
-	// Build and send a history sync request
-	historyMsg := client.BuildHistorySyncRequest(nil, 100)
-	if historyMsg == nil {
-		fmt.Println("Failed to build history sync request.")
-		return
-	}
-
-	_, err := client.SendMessage(context.Background(), types.JID{
-		Server: "s.whatsapp.net",
-		User:   "status",
-	}, historyMsg)
-
+	anchor, err := messageStore.GetOldestMessage(chatJID)
 	if err != nil {
-		fmt.Printf("Failed to request history sync: %v\n", err)
-	} else {
-		fmt.Println("History sync requested. Waiting for server response...")
+		return fmt.Errorf("no stored message to anchor a history sync in chat %s: %v", chatJID, err)
 	}
+
+	historyMsg := client.BuildHistorySyncRequest(&types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     anchor.Chat,
+			IsFromMe: anchor.IsFromMe,
+			IsGroup:  anchor.Chat.Server == types.GroupServer,
+		},
+		ID:        anchor.MessageID,
+		Timestamp: anchor.Timestamp,
+	}, count)
+	if historyMsg == nil {
+		return errors.New("failed to build history sync request")
+	}
+
+	// The request is a peer message, not a chat message: sending it anywhere else silently does
+	// nothing, which is why the previous SendMessage-to-status implementation was dead code.
+	if _, err := client.SendPeerMessage(ctx, historyMsg); err != nil {
+		return fmt.Errorf("failed to send history sync request: %v", err)
+	}
+	return nil
+}
+
+// syncAnchor is the oldest stored message of a chat: the point an on-demand sync backfills from.
+type syncAnchor struct {
+	Chat      types.JID
+	MessageID types.MessageID
+	IsFromMe  bool
+	Timestamp time.Time
+}
+
+// GetOldestMessage returns the oldest stored message of a chat.
+func (store *MessageStore) GetOldestMessage(chatJID string) (syncAnchor, error) {
+	var anchor syncAnchor
+	var id string
+	var isFromMe bool
+	var timestamp time.Time
+
+	err := store.db.QueryRow(
+		`SELECT id, COALESCE(is_from_me, 0), timestamp FROM messages
+		WHERE chat_jid = ? AND id != '' ORDER BY timestamp ASC LIMIT 1`,
+		chatJID,
+	).Scan(&id, &isFromMe, &timestamp)
+	if err != nil {
+		return anchor, err
+	}
+
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return anchor, fmt.Errorf("invalid chat jid %q: %v", chatJID, err)
+	}
+
+	anchor = syncAnchor{Chat: chat, MessageID: types.MessageID(id), IsFromMe: isFromMe, Timestamp: timestamp}
+	return anchor, nil
+}
+
+// GetLatestChatJID returns the most recently active chat.
+func (store *MessageStore) GetLatestChatJID() (string, error) {
+	var jid string
+	err := store.db.QueryRow("SELECT jid FROM chats ORDER BY last_message_time DESC LIMIT 1").Scan(&jid)
+	return jid, err
 }
 
 // analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file
