@@ -157,6 +157,17 @@ You can send various media types to your WhatsApp contacts:
 
 #### Media Downloading
 
+WhatsApp only serves an attachment for a limited time. When the CDN answers `403`, `404` or `410`
+the tool reports `media is no longer available from WhatsApp`. Options:
+
+- `download_media(..., request_retry=true)` — ask the sender's phone to re-upload the media
+  (whatsmeow `SendMediaRetryReceipt`). This sends a receipt to that phone, so it is opt-in.
+- `AUTO_DOWNLOAD_MEDIA=1` on the bridge — download attachments as they arrive instead of on first
+  request, which keeps them before they expire.
+
+Timeouts are configurable on the Python side: `WHATSAPP_REQUEST_TIMEOUT` (default 30s) for send and
+list calls, `WHATSAPP_DOWNLOAD_TIMEOUT` (default 120s) for downloads.
+
 By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
 
 ## Technical Details

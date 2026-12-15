@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -73,6 +75,7 @@ func NewMessageStore() (*MessageStore, error) {
 			id TEXT,
 			chat_jid TEXT,
 			sender TEXT,
+			sender_jid TEXT,
 			content TEXT,
 			timestamp TIMESTAMP,
 			is_from_me BOOLEAN,
@@ -93,10 +96,15 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
 
-	// Databases created before direct_path existed only have the media URL.
-	if err := ensureColumn(db, "messages", "direct_path", "TEXT"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to migrate messages table: %v", err)
+	// Databases created before these columns existed are migrated in place.
+	for _, col := range [][2]string{
+		{"direct_path", "TEXT"},
+		{"sender_jid", "TEXT"},
+	} {
+		if err := ensureColumn(db, "messages", col[0], col[1]); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("failed to migrate messages table: %v", err)
+		}
 	}
 
 	return &MessageStore{db: db}, nil
@@ -144,7 +152,7 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 }
 
 // Store a message in the database
-func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool, info MediaInfo) error {
+func (store *MessageStore) StoreMessage(id, chatJID, sender, senderJID, content string, timestamp time.Time, isFromMe bool, info MediaInfo) error {
 	// Only store if there's actual content or media
 	if content == "" && info.Type == "" {
 		return nil
@@ -152,9 +160,9 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 
 	_, err := store.db.Exec(
 		`INSERT OR REPLACE INTO messages 
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, direct_path, media_key, file_sha256, file_enc_sha256, file_length) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, chatJID, sender, content, timestamp, isFromMe, info.Type, info.Filename, info.URL, info.DirectPath,
+		(id, chat_jid, sender, sender_jid, content, timestamp, is_from_me, media_type, filename, url, direct_path, media_key, file_sha256, file_enc_sha256, file_length) 
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, chatJID, sender, senderJID, content, timestamp, isFromMe, info.Type, info.Filename, info.URL, info.DirectPath,
 		info.MediaKey, info.FileSHA256, info.FileEncSHA256, info.FileLength,
 	)
 	return err
@@ -520,6 +528,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		msg.Info.ID,
 		chatJID,
 		sender,
+		msg.Info.Sender.String(),
 		content,
 		msg.Info.Timestamp,
 		msg.Info.IsFromMe,
@@ -542,6 +551,17 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		} else if content != "" {
 			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
 		}
+
+		if autoDownloadMedia && info.Type != "" {
+			go func(messageID, chatID string) {
+				success, _, filename, path, err := downloadMedia(context.Background(), client, messageStore, messageID, chatID, true)
+				if success {
+					fmt.Printf("Auto-downloaded media to %s\n", path)
+				} else {
+					fmt.Printf("Auto-download failed for %s (%s): %v\n", messageID, filename, err)
+				}
+			}(msg.Info.ID, chatJID)
+		}
 	}
 }
 
@@ -549,6 +569,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 type DownloadMediaRequest struct {
 	MessageID string `json:"message_id"`
 	ChatJID   string `json:"chat_jid"`
+	// RequestRetry asks the sending phone to re-upload the media when WhatsApp reports it as
+	// expired; it only happens when this flag is set.
+	RequestRetry bool `json:"request_retry,omitempty"`
 }
 
 // DownloadMediaResponse represents the response for the download media API
@@ -557,6 +580,68 @@ type DownloadMediaResponse struct {
 	Message  string `json:"message"`
 	Filename string `json:"filename,omitempty"`
 	Path     string `json:"path,omitempty"`
+}
+
+// SetDirectPath stores a refreshed direct path, e.g. one received from a media retry notification.
+func (store *MessageStore) SetDirectPath(id, chatJID, directPath string) error {
+	_, err := store.db.Exec(
+		"UPDATE messages SET direct_path = ? WHERE id = ? AND chat_jid = ?",
+		directPath, id, chatJID,
+	)
+	return err
+}
+
+// MediaRetryTarget is the message metadata whatsmeow needs to ask for a re-upload.
+type MediaRetryTarget struct {
+	MessageID types.MessageID
+	Chat      types.JID
+	Sender    types.JID
+	IsFromMe  bool
+	MediaKey  []byte
+}
+
+// GetMediaRetryTarget loads the metadata of a message for a media retry receipt.
+func (store *MessageStore) GetMediaRetryTarget(id, chatJID string) (MediaRetryTarget, error) {
+	var target MediaRetryTarget
+	var senderJID, sender string
+	var isFromMe bool
+	var mediaKey []byte
+
+	err := store.db.QueryRow(
+		`SELECT COALESCE(sender_jid, ''), COALESCE(sender, ''), COALESCE(is_from_me, 0), media_key
+		FROM messages WHERE id = ? AND chat_jid = ?`,
+		id, chatJID,
+	).Scan(&senderJID, &sender, &isFromMe, &mediaKey)
+	if err != nil {
+		return target, err
+	}
+
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return target, fmt.Errorf("invalid chat jid %q: %v", chatJID, err)
+	}
+
+	// Rows written before sender_jid existed only carry the user part.
+	if senderJID == "" {
+		senderJID = sender
+	}
+
+	target = MediaRetryTarget{
+		MessageID: types.MessageID(id),
+		Chat:      chat,
+		Sender:    normalizeSenderJID(senderJID),
+		IsFromMe:  isFromMe,
+		MediaKey:  mediaKey,
+	}
+	return target, nil
+}
+
+// normalizeSenderJID turns a stored sender (full JID or bare user part) into a usable JID.
+func normalizeSenderJID(raw string) types.JID {
+	if jid, err := types.ParseJID(raw); err == nil && jid.User != "" && jid.Server != "" {
+		return jid
+	}
+	return types.NewJID(raw, types.DefaultUserServer)
 }
 
 // Get media info from the database
@@ -629,6 +714,91 @@ var (
 	errMediaExpired     = errors.New("media is no longer available from WhatsApp")
 )
 
+// isExpiredMediaError reports whether WhatsApp no longer serves the media (403/404/410).
+func isExpiredMediaError(err error) bool {
+	return errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
+}
+
+// autoDownloadMedia fetches attachments as they arrive (opt-in with AUTO_DOWNLOAD_MEDIA=1) instead
+// of waiting for an explicit download_media call, which may come after the CDN entry expired.
+var autoDownloadMedia = func() bool {
+	switch strings.ToLower(os.Getenv("AUTO_DOWNLOAD_MEDIA")) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}()
+
+// mediaRetryWait bounds how long a download waits for the sender's phone to re-upload the media.
+const mediaRetryWait = 20 * time.Second
+
+// mediaRetryWaiters routes *events.MediaRetry notifications to the download that asked for one.
+var mediaRetryWaiters sync.Map
+
+// notifyMediaRetry hands a re-upload notification to the waiting download, if any.
+func notifyMediaRetry(evt *events.MediaRetry) {
+	ch, ok := mediaRetryWaiters.Load(evt.MessageID)
+	if !ok {
+		return
+	}
+	select {
+	case ch.(chan *events.MediaRetry) <- evt:
+	default:
+	}
+}
+
+// requestMediaRetry asks the sending device to re-upload the media and returns the refreshed
+// direct path carried by the notification.
+func requestMediaRetry(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (string, error) {
+	target, err := messageStore.GetMediaRetryTarget(messageID, chatJID)
+	if err != nil {
+		return "", fmt.Errorf("failed to load message for media retry: %v", err)
+	}
+	if len(target.MediaKey) == 0 {
+		return "", errors.New("message has no media key, cannot request a re-upload")
+	}
+
+	events := make(chan *events.MediaRetry, 1)
+	mediaRetryWaiters.Store(target.MessageID, events)
+	defer mediaRetryWaiters.Delete(target.MessageID)
+
+	messageInfo := &types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     target.Chat,
+			Sender:   target.Sender,
+			IsFromMe: target.IsFromMe,
+			IsGroup:  target.Chat.Server == types.GroupServer,
+		},
+		ID: target.MessageID,
+	}
+	if err := client.SendMediaRetryReceipt(ctx, messageInfo, target.MediaKey); err != nil {
+		return "", fmt.Errorf("failed to request media re-upload: %v", err)
+	}
+
+	retryCtx, cancel := context.WithTimeout(ctx, mediaRetryWait)
+	defer cancel()
+
+	select {
+	case evt := <-events:
+		notification, err := whatsmeow.DecryptMediaRetryNotification(evt, target.MediaKey)
+		if err != nil {
+			return "", fmt.Errorf("failed to decrypt media retry notification: %v", err)
+		}
+		if notification.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS {
+			return "", fmt.Errorf("the sending device could not re-upload the media (result %s)", notification.GetResult())
+		}
+		if notification.GetDirectPath() == "" {
+			return "", errors.New("media retry notification carried no direct path")
+		}
+		return notification.GetDirectPath(), nil
+	case <-retryCtx.Done():
+		return "", fmt.Errorf("timed out after %s waiting for the media re-upload", mediaRetryWait)
+	}
+}
+
 // downloadErrorStatus maps a download failure to the HTTP status the REST layer reports.
 func downloadErrorStatus(err error) int {
 	switch {
@@ -644,7 +814,7 @@ func downloadErrorStatus(err error) int {
 }
 
 // Function to download media from a message
-func downloadMedia(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+func downloadMedia(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string, allowRetry bool) (bool, string, string, string, error) {
 	// Get media info from the database
 	info, err := messageStore.GetMediaInfo(messageID, chatJID)
 	if err != nil {
@@ -721,10 +891,21 @@ func downloadMedia(ctx context.Context, client *whatsmeow.Client, messageStore *
 
 	// Download the media using whatsmeow client
 	mediaData, err := client.Download(ctx, downloader)
+	if err != nil && allowRetry && isExpiredMediaError(err) {
+		fmt.Printf("Media expired (403/404/410), asking the sending device to re-upload it...\n")
+		refreshedPath, retryErr := requestMediaRetry(ctx, client, messageStore, messageID, chatJID)
+		if retryErr != nil {
+			fmt.Printf("Media retry failed: %v\n", retryErr)
+		} else {
+			if storeErr := messageStore.SetDirectPath(messageID, chatJID, refreshedPath); storeErr != nil {
+				fmt.Printf("Failed to persist refreshed direct path: %v\n", storeErr)
+			}
+			downloader.DirectPath = refreshedPath
+			mediaData, err = client.Download(ctx, downloader)
+		}
+	}
 	if err != nil {
-		if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
-			errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
-			errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
+		if isExpiredMediaError(err) {
 			return false, "", "", "", fmt.Errorf("%w: %v", errMediaExpired, err)
 		}
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
@@ -842,7 +1023,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		}
 
 		// Download the media, cancelling the CDN fetch when the client goes away
-		success, mediaType, filename, path, err := downloadMedia(r.Context(), client, messageStore, req.MessageID, req.ChatJID)
+		success, mediaType, filename, path, err := downloadMedia(r.Context(), client, messageStore, req.MessageID, req.ChatJID, req.RequestRetry)
 
 		// Handle download result
 		if !success || err != nil {
@@ -945,6 +1126,10 @@ func main() {
 		case *events.HistorySync:
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
+
+		case *events.MediaRetry:
+			// Hand re-upload notifications to the download waiting for one
+			notifyMediaRetry(v)
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
@@ -1214,6 +1399,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					msgID,
 					chatJID,
 					sender,
+					normalizeSenderJID(sender).String(),
 					content,
 					timestamp,
 					isFromMe,

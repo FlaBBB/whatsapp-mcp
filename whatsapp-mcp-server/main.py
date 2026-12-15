@@ -222,19 +222,22 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     }
 
 @mcp.tool()
-def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
+def download_media(message_id: str, chat_jid: str, request_retry: bool = False) -> Dict[str, Any]:
     """Download media from a WhatsApp message and get the local file path.
     
     Args:
         message_id: The ID of the message containing the media
         chat_jid: The JID of the chat containing the message (`chat_jid` from
             list_messages/search_messages, not the sender JID)
+        request_retry: Ask the sending phone to re-upload the media when WhatsApp reports it as
+            expired. Use this only after a plain download failed, since it sends a receipt to
+            that phone.
     
     Returns:
         A dictionary containing success status, a status message, and the file path if successful.
         On failure the message is the bridge's own reason (e.g. media expired, unknown message).
     """
-    success, message, file_path = whatsapp_download_media(message_id, chat_jid)
+    success, message, file_path = whatsapp_download_media(message_id, chat_jid, request_retry)
     
     if success and file_path:
         return {
