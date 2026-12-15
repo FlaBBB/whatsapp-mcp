@@ -158,10 +158,26 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, senderJID, content 
 		return nil
 	}
 
+	// Upsert instead of replace: history sync re-stores messages that were already received live,
+	// and it must not overwrite the stored media metadata (or the filename a file was saved under).
 	_, err := store.db.Exec(
-		`INSERT OR REPLACE INTO messages 
+		`INSERT INTO messages 
 		(id, chat_jid, sender, sender_jid, content, timestamp, is_from_me, media_type, filename, url, direct_path, media_key, file_sha256, file_enc_sha256, file_length) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id, chat_jid) DO UPDATE SET
+			sender = excluded.sender,
+			sender_jid = COALESCE(NULLIF(excluded.sender_jid, ''), messages.sender_jid),
+			content = excluded.content,
+			timestamp = COALESCE(messages.timestamp, excluded.timestamp),
+			is_from_me = excluded.is_from_me,
+			media_type = COALESCE(NULLIF(excluded.media_type, ''), messages.media_type),
+			filename = CASE WHEN NULLIF(messages.filename, '') IS NOT NULL THEN messages.filename ELSE excluded.filename END,
+			url = COALESCE(NULLIF(excluded.url, ''), messages.url),
+			direct_path = COALESCE(NULLIF(excluded.direct_path, ''), messages.direct_path),
+			media_key = COALESCE(excluded.media_key, messages.media_key),
+			file_sha256 = COALESCE(excluded.file_sha256, messages.file_sha256),
+			file_enc_sha256 = COALESCE(excluded.file_enc_sha256, messages.file_enc_sha256),
+			file_length = COALESCE(NULLIF(excluded.file_length, 0), messages.file_length)`,
 		id, chatJID, sender, senderJID, content, timestamp, isFromMe, info.Type, info.Filename, info.URL, info.DirectPath,
 		info.MediaKey, info.FileSHA256, info.FileEncSHA256, info.FileLength,
 	)
@@ -428,8 +444,32 @@ type MediaInfo struct {
 	FileLength    uint64
 }
 
+// mediaFilename builds a stable filename from the message time and ID: history sync cannot rename
+// a row, and two attachments stored in the same second cannot collide.
+func mediaFilename(prefix, extension string, timestamp time.Time, messageID string) string {
+	when := timestamp
+	if when.IsZero() {
+		when = time.Now()
+	}
+
+	suffix := ""
+	for _, r := range messageID {
+		if len(suffix) == 12 {
+			break
+		}
+		if (r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') {
+			suffix += string(r)
+		}
+	}
+	if suffix != "" {
+		suffix = "_" + suffix
+	}
+
+	return prefix + "_" + when.Format("20060102_150405") + suffix + extension
+}
+
 // Extract media info from a message
-func extractMediaInfo(msg *waProto.Message) MediaInfo {
+func extractMediaInfo(msg *waProto.Message, timestamp time.Time, messageID string) MediaInfo {
 	if msg == nil {
 		return MediaInfo{}
 	}
@@ -438,7 +478,7 @@ func extractMediaInfo(msg *waProto.Message) MediaInfo {
 	if img := msg.GetImageMessage(); img != nil {
 		return MediaInfo{
 			Type:          "image",
-			Filename:      "image_" + time.Now().Format("20060102_150405") + ".jpg",
+			Filename:      mediaFilename("image", ".jpg", timestamp, messageID),
 			URL:           img.GetURL(),
 			DirectPath:    img.GetDirectPath(),
 			MediaKey:      img.GetMediaKey(),
@@ -452,7 +492,7 @@ func extractMediaInfo(msg *waProto.Message) MediaInfo {
 	if vid := msg.GetVideoMessage(); vid != nil {
 		return MediaInfo{
 			Type:          "video",
-			Filename:      "video_" + time.Now().Format("20060102_150405") + ".mp4",
+			Filename:      mediaFilename("video", ".mp4", timestamp, messageID),
 			URL:           vid.GetURL(),
 			DirectPath:    vid.GetDirectPath(),
 			MediaKey:      vid.GetMediaKey(),
@@ -466,7 +506,7 @@ func extractMediaInfo(msg *waProto.Message) MediaInfo {
 	if aud := msg.GetAudioMessage(); aud != nil {
 		return MediaInfo{
 			Type:          "audio",
-			Filename:      "audio_" + time.Now().Format("20060102_150405") + ".ogg",
+			Filename:      mediaFilename("audio", ".ogg", timestamp, messageID),
 			URL:           aud.GetURL(),
 			DirectPath:    aud.GetDirectPath(),
 			MediaKey:      aud.GetMediaKey(),
@@ -480,7 +520,7 @@ func extractMediaInfo(msg *waProto.Message) MediaInfo {
 	if doc := msg.GetDocumentMessage(); doc != nil {
 		filename := doc.GetFileName()
 		if filename == "" {
-			filename = "document_" + time.Now().Format("20060102_150405")
+			filename = mediaFilename("document", "", timestamp, messageID)
 		}
 		return MediaInfo{
 			Type:          "document",
@@ -516,7 +556,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	content := extractTextContent(msg.Message)
 
 	// Extract media info
-	info := extractMediaInfo(msg.Message)
+	info := extractMediaInfo(msg.Message, msg.Info.Timestamp, msg.Info.ID)
 
 	// Skip if there's no content and no media
 	if content == "" && info.Type == "" {
@@ -1349,10 +1389,24 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					}
 				}
 
+				// Store message
+				msgID := ""
+				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
+					msgID = *msg.Message.Key.ID
+				}
+
+				// Get message timestamp
+				timestamp := time.Time{}
+				if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
+					timestamp = time.Unix(int64(ts), 0)
+				} else {
+					continue
+				}
+
 				// Extract media info
 				info := MediaInfo{}
 				if msg.Message.Message != nil {
-					info = extractMediaInfo(msg.Message.Message)
+					info = extractMediaInfo(msg.Message.Message, timestamp, msgID)
 				}
 
 				// Log the message content for debugging
@@ -1379,20 +1433,6 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					}
 				} else {
 					sender = jid.User
-				}
-
-				// Store message
-				msgID := ""
-				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
-					msgID = *msg.Message.Key.ID
-				}
-
-				// Get message timestamp
-				timestamp := time.Time{}
-				if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
-					timestamp = time.Unix(int64(ts), 0)
-				} else {
-					continue
 				}
 
 				err = messageStore.StoreMessage(
