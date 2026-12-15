@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -619,17 +620,40 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 	return d.MediaType
 }
 
+// Errors returned by downloadMedia, so the REST layer can answer with a meaningful status code.
+var (
+	errMessageNotFound  = errors.New("message not found")
+	errNotMediaMessage  = errors.New("not a media message")
+	errIncompleteMedia  = errors.New("incomplete media information")
+	errUnsupportedMedia = errors.New("unsupported media type")
+	errMediaExpired     = errors.New("media is no longer available from WhatsApp")
+)
+
+// downloadErrorStatus maps a download failure to the HTTP status the REST layer reports.
+func downloadErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, errMediaExpired):
+		return http.StatusGone
+	case errors.Is(err, errMessageNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, errNotMediaMessage), errors.Is(err, errIncompleteMedia), errors.Is(err, errUnsupportedMedia):
+		return http.StatusUnprocessableEntity
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
 // Function to download media from a message
 func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
 	// Get media info from the database
 	info, err := messageStore.GetMediaInfo(messageID, chatJID)
 	if err != nil {
-		return false, "", "", "", fmt.Errorf("failed to find message: %v", err)
+		return false, "", "", "", fmt.Errorf("%w: %v", errMessageNotFound, err)
 	}
 
 	// Check if this is a media message
 	if info.Type == "" {
-		return false, "", "", "", fmt.Errorf("not a media message")
+		return false, "", "", "", errNotMediaMessage
 	}
 
 	// Create directory for the chat if it doesn't exist
@@ -655,7 +679,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 	// If we don't have all the media info we need, we can't download
 	if len(info.MediaKey) == 0 || len(info.FileSHA256) == 0 || len(info.FileEncSHA256) == 0 || info.FileLength == 0 {
-		return false, "", "", "", fmt.Errorf("incomplete media information for download")
+		return false, "", "", "", errIncompleteMedia
 	}
 
 	// The protobuf direct path already carries the signed CDN query string. Rows written before
@@ -665,7 +689,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		directPath = extractDirectPathFromURL(info.URL)
 	}
 	if directPath == "" {
-		return false, "", "", "", fmt.Errorf("incomplete media information for download")
+		return false, "", "", "", errIncompleteMedia
 	}
 
 	fmt.Printf("Attempting to download media for message %s in chat %s...\n", messageID, chatJID)
@@ -682,7 +706,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	case "document":
 		waMediaType = whatsmeow.MediaDocument
 	default:
-		return false, "", "", "", fmt.Errorf("unsupported media type: %s", info.Type)
+		return false, "", "", "", fmt.Errorf("%w: %s", errUnsupportedMedia, info.Type)
 	}
 
 	downloader := &MediaDownloader{
@@ -698,6 +722,11 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	// Download the media using whatsmeow client
 	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
+		if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+			errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+			errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
+			return false, "", "", "", fmt.Errorf("%w: %v", errMediaExpired, err)
+		}
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
 
@@ -708,6 +737,13 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", info.Type, absPath, len(mediaData))
 	return true, info.Type, info.Filename, absPath, nil
+}
+
+// writeJSON writes a JSON response with the given status code.
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(body)
 }
 
 // Extract the direct path from a WhatsApp media URL.
@@ -779,46 +815,51 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			writeJSON(w, http.StatusMethodNotAllowed, DownloadMediaResponse{
+				Success: false,
+				Message: "method not allowed",
+			})
 			return
 		}
 
 		// Parse the request body
 		var req DownloadMediaRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			writeJSON(w, http.StatusBadRequest, DownloadMediaResponse{
+				Success: false,
+				Message: "invalid request format: " + err.Error(),
+			})
 			return
 		}
 
 		// Validate request
 		if req.MessageID == "" || req.ChatJID == "" {
-			http.Error(w, "Message ID and Chat JID are required", http.StatusBadRequest)
+			writeJSON(w, http.StatusBadRequest, DownloadMediaResponse{
+				Success: false,
+				Message: "message_id and chat_jid are required",
+			})
 			return
 		}
 
 		// Download the media
 		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
 
-		// Set response headers
-		w.Header().Set("Content-Type", "application/json")
-
 		// Handle download result
 		if !success || err != nil {
-			errMsg := "Unknown error"
+			errMsg := "unknown error"
 			if err != nil {
 				errMsg = err.Error()
 			}
 
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(DownloadMediaResponse{
+			writeJSON(w, downloadErrorStatus(err), DownloadMediaResponse{
 				Success: false,
-				Message: fmt.Sprintf("Failed to download media: %s", errMsg),
+				Message: errMsg,
 			})
 			return
 		}
 
 		// Send successful response
-		json.NewEncoder(w).Encode(DownloadMediaResponse{
+		writeJSON(w, http.StatusOK, DownloadMediaResponse{
 			Success:  true,
 			Message:  fmt.Sprintf("Successfully downloaded %s media", mediaType),
 			Filename: filename,
