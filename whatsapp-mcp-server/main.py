@@ -12,7 +12,8 @@ from whatsapp import (
     send_message as whatsapp_send_message,
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
-    download_media as whatsapp_download_media
+    download_media as whatsapp_download_media,
+    request_history_sync as whatsapp_request_history_sync
 )
 
 # Initialize FastMCP server
@@ -222,29 +223,54 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     }
 
 @mcp.tool()
-def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
+def download_media(message_id: str, chat_jid: Optional[str] = None, request_retry: bool = False) -> Dict[str, Any]:
     """Download media from a WhatsApp message and get the local file path.
     
     Args:
         message_id: The ID of the message containing the media
-        chat_jid: The JID of the chat containing the message
+        chat_jid: Optional chat JID (`chat_jid` from list_messages/search_messages, not the
+            sender JID). Omit it and the bridge resolves the chat from the message ID.
+        request_retry: Ask the sending phone to re-upload the media when WhatsApp reports it as
+            expired. Use this only after a plain download failed, since it sends a receipt to
+            that phone.
     
     Returns:
-        A dictionary containing success status, a status message, and the file path if successful
+        A dictionary containing success status, a status message, and the file path if successful.
+        On failure the message is the bridge's own reason (e.g. media expired, unknown message).
     """
-    file_path = whatsapp_download_media(message_id, chat_jid)
+    success, message, file_path = whatsapp_download_media(message_id, chat_jid, request_retry)
     
-    if file_path:
+    if success and file_path:
         return {
             "success": True,
-            "message": "Media downloaded successfully",
+            "message": message,
             "file_path": file_path
         }
-    else:
-        return {
-            "success": False,
-            "message": "Failed to download media"
-        }
+    return {
+        "success": False,
+        "message": message or "Failed to download media"
+    }
+
+@mcp.tool()
+def sync_history(chat_jid: Optional[str] = None, count: int = 50) -> Dict[str, Any]:
+    """Request an on-demand history sync (backfill) for one WhatsApp chat.
+    
+    Use this when a conversation has holes: the bridge asks the primary device for older messages
+    anchored on the oldest message it has stored for that chat. Messages newer than the newest
+    stored one are replayed by WhatsApp's offline queue on reconnect, not by this request.
+    
+    Args:
+        chat_jid: Chat to backfill; defaults to the most recently active chat
+        count: How many messages to request (1-200, default 50)
+    
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    success, message = whatsapp_request_history_sync(chat_jid, count)
+    return {
+        "success": success,
+        "message": message
+    }
 
 if __name__ == "__main__":
     # Initialize and run the server

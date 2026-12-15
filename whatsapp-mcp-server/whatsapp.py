@@ -10,6 +10,11 @@ import audio
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
 
+# A wedged bridge (websocket reconnect, systemd restart, slow CDN fetch) must never hang the
+# MCP client: every call to the bridge is bounded.
+REQUEST_TIMEOUT = float(os.environ.get("WHATSAPP_REQUEST_TIMEOUT", "30"))
+DOWNLOAD_TIMEOUT = float(os.environ.get("WHATSAPP_DOWNLOAD_TIMEOUT", "120"))
+
 @dataclass
 class Message:
     timestamp: datetime
@@ -634,7 +639,7 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
             "message": message,
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -668,7 +673,7 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -708,7 +713,7 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -724,44 +729,85 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def download_media(message_id: str, chat_jid: str) -> Optional[str]:
-    """Download media from a message and return the local file path.
+def download_media(message_id: str, chat_jid: Optional[str] = None, request_retry: bool = False) -> Tuple[bool, str, Optional[str]]:
+    """Download media from a message.
     
     Args:
         message_id: The ID of the message containing the media
-        chat_jid: The JID of the chat containing the message
+        chat_jid: Optional chat JID (`chat_jid` from list_messages/search_messages, not the
+            sender JID). WhatsApp message IDs are unique, so the bridge resolves the chat when
+            this is omitted; passing the wrong JID is reported with the right one.
+        request_retry: Ask the sending phone to re-upload the media when WhatsApp reports it as
+            expired (403/404/410). Off by default because it sends a receipt to that phone.
     
     Returns:
-        The local file path if download was successful, None otherwise
+        A tuple of (success, message, file_path). On failure the message carries the
+        bridge's reason (HTTP status, expired media, unknown message, …) instead of a
+        generic "failed", so callers can report and retry correctly.
     """
     try:
         url = f"{WHATSAPP_API_BASE_URL}/download"
         payload = {
             "message_id": message_id,
-            "chat_jid": chat_jid
+            "request_retry": request_retry
         }
+        if chat_jid:
+            payload["chat_jid"] = chat_jid
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=DOWNLOAD_TIMEOUT)
         
         if response.status_code == 200:
             result = response.json()
-            if result.get("success", False):
-                path = result.get("path")
-                print(f"Media downloaded successfully: {path}")
-                return path
-            else:
-                print(f"Download failed: {result.get('message', 'Unknown error')}")
-                return None
-        else:
-            print(f"Error: HTTP {response.status_code} - {response.text}")
-            return None
+            return (
+                bool(result.get("success", False)),
+                result.get("message", "Unknown response"),
+                result.get("path"),
+            )
+        
+        # Error responses carry a JSON reason whenever the bridge could answer.
+        try:
+            result = response.json()
+        except json.JSONDecodeError:
+            return False, f"Error: HTTP {response.status_code} - {response.text}", None
+        return False, result.get("message") or f"Error: HTTP {response.status_code} - {response.text}", None
             
     except requests.RequestException as e:
-        print(f"Request error: {str(e)}")
-        return None
-    except json.JSONDecodeError:
-        print(f"Error parsing response: {response.text}")
-        return None
+        return False, f"Request error: {str(e)}", None
     except Exception as e:
-        print(f"Unexpected error: {str(e)}")
-        return None
+        return False, f"Unexpected error: {str(e)}", None
+
+def request_history_sync(chat_jid: Optional[str] = None, count: int = 50) -> Tuple[bool, str]:
+    """Ask the bridge for an on-demand history sync of one chat.
+    
+    Backfills older messages of a chat (anchored on the oldest message already stored), which is
+    how a conversation with holes in it gets repaired. Newer messages are replayed by WhatsApp's
+    offline queue on reconnect; the bridge logs how many of those it received.
+    
+    Args:
+        chat_jid: Chat to backfill; defaults to the most recently active chat on the bridge.
+        count: How many messages to request (1-200, default 50).
+    
+    Returns:
+        A tuple of (success, message)
+    """
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/sync"
+        payload = {"count": count}
+        if chat_jid:
+            payload["chat_jid"] = chat_jid
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+        
+        if response.status_code == 200:
+            result = response.json()
+            return bool(result.get("success", False)), result.get("message", "Unknown response")
+        
+        try:
+            result = response.json()
+        except json.JSONDecodeError:
+            return False, f"Error: HTTP {response.status_code} - {response.text}"
+        return False, result.get("message") or f"Error: HTTP {response.status_code} - {response.text}"
+            
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
