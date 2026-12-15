@@ -622,6 +622,13 @@ type DownloadMediaResponse struct {
 	Path     string `json:"path,omitempty"`
 }
 
+// FindChatJID returns the chat a stored message belongs to, or sql.ErrNoRows.
+func (store *MessageStore) FindChatJID(id string) (string, error) {
+	var chatJID string
+	err := store.db.QueryRow("SELECT chat_jid FROM messages WHERE id = ? LIMIT 1", id).Scan(&chatJID)
+	return chatJID, err
+}
+
 // SetDirectPath stores a refreshed direct path, e.g. one received from a media retry notification.
 func (store *MessageStore) SetDirectPath(id, chatJID, directPath string) error {
 	_, err := store.db.Exec(
@@ -855,10 +862,23 @@ func downloadErrorStatus(err error) int {
 
 // Function to download media from a message
 func downloadMedia(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string, allowRetry bool) (bool, string, string, string, error) {
+	// WhatsApp message IDs are unique, so the chat is optional: resolve it when the caller did
+	// not pass one, and point at the right chat when the caller passed the wrong one.
+	if chatJID == "" {
+		resolved, lookupErr := messageStore.FindChatJID(messageID)
+		if lookupErr != nil {
+			return false, "", "", "", fmt.Errorf("%w: no stored message with id %s", errMessageNotFound, messageID)
+		}
+		chatJID = resolved
+	}
+
 	// Get media info from the database
 	info, err := messageStore.GetMediaInfo(messageID, chatJID)
 	if err != nil {
-		return false, "", "", "", fmt.Errorf("%w: %v", errMessageNotFound, err)
+		if other, lookupErr := messageStore.FindChatJID(messageID); lookupErr == nil && other != chatJID {
+			return false, "", "", "", fmt.Errorf("%w: message %s is in chat %s, not in %s", errMessageNotFound, messageID, other, chatJID)
+		}
+		return false, "", "", "", fmt.Errorf("%w: message %s not found in chat %s", errMessageNotFound, messageID, chatJID)
 	}
 
 	// Check if this is a media message
@@ -1053,11 +1073,11 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		// Validate request
-		if req.MessageID == "" || req.ChatJID == "" {
+		// Validate request. chat_jid is optional: the bridge resolves it from the message ID.
+		if req.MessageID == "" {
 			writeJSON(w, http.StatusBadRequest, DownloadMediaResponse{
 				Success: false,
-				Message: "message_id and chat_jid are required",
+				Message: "message_id is required",
 			})
 			return
 		}

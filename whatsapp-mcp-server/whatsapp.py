@@ -729,12 +729,14 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def download_media(message_id: str, chat_jid: str, request_retry: bool = False) -> Tuple[bool, str, Optional[str]]:
+def download_media(message_id: str, chat_jid: Optional[str] = None, request_retry: bool = False) -> Tuple[bool, str, Optional[str]]:
     """Download media from a message.
     
     Args:
         message_id: The ID of the message containing the media
-        chat_jid: The JID of the chat containing the message
+        chat_jid: Optional chat JID (`chat_jid` from list_messages/search_messages, not the
+            sender JID). WhatsApp message IDs are unique, so the bridge resolves the chat when
+            this is omitted; passing the wrong JID is reported with the right one.
         request_retry: Ask the sending phone to re-upload the media when WhatsApp reports it as
             expired (403/404/410). Off by default because it sends a receipt to that phone.
     
@@ -747,9 +749,10 @@ def download_media(message_id: str, chat_jid: str, request_retry: bool = False) 
         url = f"{WHATSAPP_API_BASE_URL}/download"
         payload = {
             "message_id": message_id,
-            "chat_jid": chat_jid,
             "request_retry": request_retry
         }
+        if chat_jid:
+            payload["chat_jid"] = chat_jid
         
         response = requests.post(url, json=payload, timeout=DOWNLOAD_TIMEOUT)
         
