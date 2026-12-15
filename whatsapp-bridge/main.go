@@ -646,6 +646,9 @@ type MediaRetryTarget struct {
 	Sender    types.JID
 	IsFromMe  bool
 	MediaKey  []byte
+	// SenderGuessed is set when the stored row had no sender_jid, so Sender's server was derived
+	// from the chat and its user part may be a LID.
+	SenderGuessed bool
 }
 
 // GetMediaRetryTarget loads the metadata of a message for a media retry receipt.
@@ -654,6 +657,7 @@ func (store *MessageStore) GetMediaRetryTarget(id, chatJID string) (MediaRetryTa
 	var senderJID, sender string
 	var isFromMe bool
 	var mediaKey []byte
+	var storedSenderJID bool
 
 	err := store.db.QueryRow(
 		`SELECT COALESCE(sender_jid, ''), COALESCE(sender, ''), COALESCE(is_from_me, 0), media_key
@@ -670,26 +674,43 @@ func (store *MessageStore) GetMediaRetryTarget(id, chatJID string) (MediaRetryTa
 	}
 
 	// Rows written before sender_jid existed only carry the user part.
-	if senderJID == "" {
+	storedSenderJID = senderJID != ""
+	if !storedSenderJID {
 		senderJID = sender
 	}
 
 	target = MediaRetryTarget{
-		MessageID: types.MessageID(id),
-		Chat:      chat,
-		Sender:    normalizeSenderJID(senderJID),
-		IsFromMe:  isFromMe,
-		MediaKey:  mediaKey,
+		MessageID:     types.MessageID(id),
+		Chat:          chat,
+		Sender:        normalizeSenderJID(senderJID, chat),
+		IsFromMe:      isFromMe,
+		MediaKey:      mediaKey,
+		SenderGuessed: !storedSenderJID && senderJID != "",
 	}
 	return target, nil
 }
 
-// normalizeSenderJID turns a stored sender (full JID or bare user part) into a usable JID.
-func normalizeSenderJID(raw string) types.JID {
-	if jid, err := types.ParseJID(raw); err == nil && jid.User != "" && jid.Server != "" {
+// normalizeChatJID parses a stored chat JID, falling back to a user JID so a bad row cannot abort
+// history sync.
+func normalizeChatJID(raw string) types.JID {
+	if jid, err := types.ParseJID(raw); err == nil && jid.Server != "" {
 		return jid
 	}
 	return types.NewJID(raw, types.DefaultUserServer)
+}
+
+// normalizeSenderJID turns a stored sender (full JID or bare user part) into a usable JID.
+// A bare user part belongs to the chat's server: in a LID chat (…@lid) the sender is a LID, and
+// addressing it as …@s.whatsapp.net sends the receipt to a device that does not exist.
+func normalizeSenderJID(raw string, chat types.JID) types.JID {
+	if jid, err := types.ParseJID(raw); err == nil && jid.User != "" && jid.Server != "" {
+		return jid
+	}
+	server := chat.Server
+	if server == "" || server == types.GroupServer {
+		server = types.DefaultUserServer
+	}
+	return types.NewJID(raw, server)
 }
 
 // Get media info from the database
@@ -802,6 +823,16 @@ func notifyMediaRetry(evt *events.MediaRetry) {
 	}
 }
 
+// resolvePN maps a LID to the phone-number JID, returning jid unchanged when no mapping exists.
+func resolvePN(ctx context.Context, client *whatsmeow.Client, jid types.JID) types.JID {
+	pn, err := client.Store.LIDs.GetPNForLID(ctx, jid)
+	if err != nil || pn.IsEmpty() {
+		fmt.Printf("No phone-number mapping for %s, the retry receipt may be ignored: %v\n", jid, err)
+		return jid
+	}
+	return pn
+}
+
 // requestMediaRetry asks the sending device to re-upload the media and returns the refreshed
 // direct path carried by the notification.
 func requestMediaRetry(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (string, error) {
@@ -817,10 +848,29 @@ func requestMediaRetry(ctx context.Context, client *whatsmeow.Client, messageSto
 	mediaRetryWaiters.Store(target.MessageID, events)
 	defer mediaRetryWaiters.Delete(target.MessageID)
 
+	// WhatsApp only routes a retry receipt addressed with a phone-number JID: an @lid-addressed
+	// rmr is accepted by the server and then silently dropped, so the phone never re-uploads.
+	// Measured on a live bridge: @lid times out after 20s, the PN answers in under 300ms.
+	chat, sender := target.Chat, target.Sender
+	if chat.Server == types.HiddenUserServer {
+		chat = resolvePN(ctx, client, chat)
+	}
+	switch {
+	case sender.Server == types.HiddenUserServer:
+		sender = resolvePN(ctx, client, sender)
+	case target.SenderGuessed:
+		// The row never stored a full sender JID, so the user part may be a LID that was guessed
+		// onto s.whatsapp.net. Look it up as a LID; an unregistered number keeps its value.
+		sender = resolvePN(ctx, client, types.NewJID(sender.User, types.HiddenUserServer))
+	}
+
+	fmt.Printf("Requesting media re-upload: chat=%s (was %s) sender=%s from_me=%v\n",
+		chat, target.Chat, sender, target.IsFromMe)
+
 	messageInfo := &types.MessageInfo{
 		MessageSource: types.MessageSource{
-			Chat:     target.Chat,
-			Sender:   target.Sender,
+			Chat:     chat,
+			Sender:   sender,
 			IsFromMe: target.IsFromMe,
 			IsGroup:  target.Chat.Server == types.GroupServer,
 		},
@@ -847,7 +897,7 @@ func requestMediaRetry(ctx context.Context, client *whatsmeow.Client, messageSto
 		}
 		return notification.GetDirectPath(), nil
 	case <-retryCtx.Done():
-		return "", fmt.Errorf("timed out after %s waiting for the media re-upload", mediaRetryWait)
+		return "", fmt.Errorf("timed out after %s waiting for the media re-upload (the sending phone may be offline)", mediaRetryWait)
 	}
 }
 
@@ -1235,6 +1285,7 @@ func main() {
 
 		case *events.MediaRetry:
 			// Hand re-upload notifications to the download waiting for one
+			fmt.Printf("Media retry notification received for %s\n", v.MessageID)
 			notifyMediaRetry(v)
 
 		case *events.OfflineSyncPreview:
@@ -1519,7 +1570,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					msgID,
 					chatJID,
 					sender,
-					normalizeSenderJID(sender).String(),
+					normalizeSenderJID(sender, normalizeChatJID(chatJID)).String(),
 					content,
 					timestamp,
 					isFromMe,
