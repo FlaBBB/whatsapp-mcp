@@ -227,24 +227,25 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
     
     Args:
         message_id: The ID of the message containing the media
-        chat_jid: The JID of the chat containing the message
+        chat_jid: The JID of the chat containing the message (`chat_jid` from
+            list_messages/search_messages, not the sender JID)
     
     Returns:
-        A dictionary containing success status, a status message, and the file path if successful
+        A dictionary containing success status, a status message, and the file path if successful.
+        On failure the message is the bridge's own reason (e.g. media expired, unknown message).
     """
-    file_path = whatsapp_download_media(message_id, chat_jid)
+    success, message, file_path = whatsapp_download_media(message_id, chat_jid)
     
-    if file_path:
+    if success and file_path:
         return {
             "success": True,
-            "message": "Media downloaded successfully",
+            "message": message,
             "file_path": file_path
         }
-    else:
-        return {
-            "success": False,
-            "message": "Failed to download media"
-        }
+    return {
+        "success": False,
+        "message": message or "Failed to download media"
+    }
 
 if __name__ == "__main__":
     # Initialize and run the server

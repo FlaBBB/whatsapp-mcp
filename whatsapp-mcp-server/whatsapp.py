@@ -724,15 +724,17 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
-def download_media(message_id: str, chat_jid: str) -> Optional[str]:
-    """Download media from a message and return the local file path.
+def download_media(message_id: str, chat_jid: str) -> Tuple[bool, str, Optional[str]]:
+    """Download media from a message.
     
     Args:
         message_id: The ID of the message containing the media
         chat_jid: The JID of the chat containing the message
     
     Returns:
-        The local file path if download was successful, None otherwise
+        A tuple of (success, message, file_path). On failure the message carries the
+        bridge's reason (HTTP status, expired media, unknown message, …) instead of a
+        generic "failed", so callers can report and retry correctly.
     """
     try:
         url = f"{WHATSAPP_API_BASE_URL}/download"
@@ -745,23 +747,20 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
         
         if response.status_code == 200:
             result = response.json()
-            if result.get("success", False):
-                path = result.get("path")
-                print(f"Media downloaded successfully: {path}")
-                return path
-            else:
-                print(f"Download failed: {result.get('message', 'Unknown error')}")
-                return None
-        else:
-            print(f"Error: HTTP {response.status_code} - {response.text}")
-            return None
+            return (
+                bool(result.get("success", False)),
+                result.get("message", "Unknown response"),
+                result.get("path"),
+            )
+        
+        # Error responses carry a JSON reason whenever the bridge could answer.
+        try:
+            result = response.json()
+        except json.JSONDecodeError:
+            return False, f"Error: HTTP {response.status_code} - {response.text}", None
+        return False, result.get("message") or f"Error: HTTP {response.status_code} - {response.text}", None
             
     except requests.RequestException as e:
-        print(f"Request error: {str(e)}")
-        return None
-    except json.JSONDecodeError:
-        print(f"Error parsing response: {response.text}")
-        return None
+        return False, f"Request error: {str(e)}", None
     except Exception as e:
-        print(f"Unexpected error: {str(e)}")
-        return None
+        return False, f"Unexpected error: {str(e)}", None
